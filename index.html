@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI 體感桌球遊戲</title>
+    
+    <!-- 引入 Google MediaPipe 手勢辨識函式庫 -->
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+
+    <style>
+        body {
+            margin: 0;
+            padding: 0;
+            background-color: #111;
+            color: white;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        #game-container {
+            position: relative;
+            width: 800px;
+            max-width: 100%;
+            aspect-ratio: 4 / 3;
+            background-color: #000;
+            border-radius: 12px;
+            box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+            overflow: hidden;
+        }
+
+        /* 隱藏原始視訊標籤，我們用 Canvas 來畫 */
+        #input_video {
+            display: none; 
+        }
+
+        #output_canvas {
+            width: 100%;
+            height: 100%;
+            display: block;
+            /* 將畫面水平翻轉，讓操作像照鏡子一樣直覺 */
+            transform: scaleX(-1); 
+        }
+
+        /* 載入畫面疊加層 */
+        #loading-overlay {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background-color: rgba(0, 0, 0, 0.8);
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            z-index: 10;
+        }
+
+        .spinner {
+            border: 4px solid rgba(255,255,255,0.3);
+            border-top: 4px solid #fff;
+            border-radius: 50%;
+            width: 40px;
+            height: 40px;
+            animation: spin 1s linear infinite;
+            margin-bottom: 20px;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+        .instructions {
+            position: absolute;
+            bottom: -60px;
+            text-align: center;
+            color: #aaa;
+            font-size: 14px;
+        }
+
+        /* 修正文字翻轉問題 (因為 canvas 被 css 翻轉了，上面的字也會反，所以我們要在 JS 畫布裡處理或者獨立一個 UI 層。這裡我們選擇在 JS 裡面把文字翻轉回來) */
+    </style>
+</head>
+<body>
+
+    <h2 style="margin-bottom: 10px;">AI x 體感遊戲：桌球大賽</h2>
+    
+    <div id="game-container">
+        <!-- 載入中畫面 -->
+        <div id="loading-overlay">
+            <div class="spinner"></div>
+            <p id="loading-text">正在載入 AI 模型並開啟攝影機...</p>
+            <p style="font-size: 12px; color: #aaa; margin-top: 10px;">請允許瀏覽器使用您的相機</p>
+        </div>
+
+        <video id="input_video" autoplay playsinline></video>
+        <canvas id="output_canvas" width="800" height="600"></canvas>
+    </div>
+
+    <div class="instructions">
+        💡 玩法：請在鏡頭前舉起手，使用<b>食指指尖</b>上下移動來控制左側的黑色球拍。
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const loadingOverlay = document.getElementById('loading-overlay');
+
+        // --- 遊戲狀態與變數 ---
+        let gameStarted = false;
+        let latestVideoFrame = null;
+        let playerHandY = 300;     // AI 偵測到的手部 Y 座標
+        let smoothedPlayerY = 300; // 平滑化後的玩家球拍 Y 座標
+
+        const PADDLE_WIDTH = 15;
+        const PADDLE_HEIGHT = 100;
+        const BALL_RADIUS = 10;
+
+        // 玩家 (左側黑色球拍)
+        const player = {
+            x: 30,
+            y: 300 - PADDLE_HEIGHT / 2,
+            score: 0
+        };
+
+        // 電腦 AI (右側紅色球拍)
+        const computer = {
+            x: canvasElement.width - 30 - PADDLE_WIDTH,
+            y: 300 - PADDLE_HEIGHT / 2,
+            score: 0,
+            speed: 5 // 電腦移動速度限制
+        };
+
+        // 乒乓球
+        const ball = {
+            x: canvasElement.width / 2,
+            y: canvasElement.height / 2,
+            velocityX: 5,
+            velocityY: 5,
+            speed: 7
+        };
+
+        // --- MediaPipe 手勢辨識設定 ---
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 1, // 只追蹤一隻手
+            modelComplexity: 1, // 模型複雜度 (0 或 1，1 比較準但稍慢)
+            minDetectionConfidence: 0.6,
+            minTrackingConfidence: 0.6
+        });
+
+        // 當 AI 辨識到結果時觸發
+        hands.onResults((results) => {
+            if (!gameStarted) {
+                gameStarted = true;
+                loadingOverlay.style.display = 'none';
+                gameLoop(); // 啟動遊戲迴圈
+            }
+
+            latestVideoFrame = results.image;
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                // 取得第一隻手的地標
+                const landmarks = results.multiHandLandmarks[0];
+                // 索引 8 是食指指尖 (Index Finger Tip)
+                const indexFingerTip = landmarks[8]; 
+                
+                // 將 0~1 的座標映射到 Canvas 的高度
+                // 因為 CSS 把 canvas 左右翻轉了，但 Y 軸不受影響
+                playerHandY = indexFingerTip.y * canvasElement.height;
+            }
+        });
+
+        // 設定並啟動攝影機
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 800,
+            height: 600
+        });
+        camera.start();
+
+        // --- 遊戲邏輯 ---
+
+        function resetBall() {
+            ball.x = canvasElement.width / 2;
+            ball.y = canvasElement.height / 2;
+            ball.speed = 7;
+            // 隨機發球方向
+            ball.velocityX = (Math.random() > 0.5 ? 1 : -1) * ball.speed;
+            ball.velocityY = (Math.random() * 2 - 1) * ball.speed;
+        }
+
+        function update() {
+            // 1. 平滑移動玩家球拍 (利用線性插值 LERP，讓移動不會太抖動)
+            smoothedPlayerY += (playerHandY - (smoothedPlayerY + PADDLE_HEIGHT / 2)) * 0.2;
+            player.y = smoothedPlayerY;
+            
+            // 限制玩家球拍不出界
+            if (player.y < 0) player.y = 0;
+            if (player.y + PADDLE_HEIGHT > canvasElement.height) player.y = canvasElement.height - PADDLE_HEIGHT;
+
+            // 2. 更新電腦 AI 球拍 (簡單追蹤球的 Y 座標)
+            let computerCenter = computer.y + PADDLE_HEIGHT / 2;
+            if (computerCenter < ball.y - 10) {
+                computer.y += computer.speed;
+            } else if (computerCenter > ball.y + 10) {
+                computer.y -= computer.speed;
+            }
+            // 限制電腦球拍不出界
+            if (computer.y < 0) computer.y = 0;
+            if (computer.y + PADDLE_HEIGHT > canvasElement.height) computer.y = canvasElement.height - PADDLE_HEIGHT;
+
+            // 3. 更新球的位置
+            ball.x += ball.velocityX;
+            ball.y += ball.velocityY;
+
+            // 4. 球碰撞上下牆壁反彈
+            if (ball.y - BALL_RADIUS < 0 || ball.y + BALL_RADIUS > canvasElement.height) {
+                ball.velocityY = -ball.velocityY;
+            }
+
+            // 5. 碰撞偵測 (判斷球是在左邊還是右邊，決定跟誰的球拍碰撞)
+            let currentPaddle = (ball.x < canvasElement.width / 2) ? player : computer;
+
+            // 檢查碰撞 (AABB 碰撞)
+            if (ball.x - BALL_RADIUS < currentPaddle.x + PADDLE_WIDTH &&
+                ball.x + BALL_RADIUS > currentPaddle.x &&
+                ball.y + BALL_RADIUS > currentPaddle.y &&
+                ball.y - BALL_RADIUS < currentPaddle.y + PADDLE_HEIGHT) {
+                
+                // 碰到球拍後反彈
+                let collidePoint = (ball.y - (currentPaddle.y + PADDLE_HEIGHT / 2));
+                // 正規化碰撞點 (-1 到 1 之間)
+                collidePoint = collidePoint / (PADDLE_HEIGHT / 2);
+                
+                // 計算反彈角度 (最大 45 度)
+                let angleRad = (Math.PI / 4) * collidePoint;
+                
+                // 改變 X 方向並增加一點速度
+                let direction = (ball.x < canvasElement.width / 2) ? 1 : -1;
+                ball.velocityX = direction * ball.speed * Math.cos(angleRad);
+                ball.velocityY = ball.speed * Math.sin(angleRad);
+                
+                // 每次擊球稍微加速
+                ball.speed += 0.2;
+            }
+
+            // 6. 得分判定
+            if (ball.x - BALL_RADIUS < 0) {
+                computer.score++;
+                resetBall();
+            } else if (ball.x + BALL_RADIUS > canvasElement.width) {
+                player.score++;
+                resetBall();
+            }
+        }
+
+        function drawTextFlipped(text, x, y, color, size) {
+            canvasCtx.save();
+            // 由於 CSS 已經將 canvas 整個水平翻轉了(ScaleX(-1))，
+            // 這裡畫出的文字會變成鏡像的。
+            // 為了讓文字正常顯示，我們要在畫文字的當下，再次水平翻轉回來。
+            canvasCtx.translate(x, y);
+            canvasCtx.scale(-1, 1); // 再次翻轉抵消 CSS 的翻轉
+            canvasCtx.fillStyle = color;
+            canvasCtx.font = `${size}px Arial`;
+            canvasCtx.textAlign = 'center';
+            canvasCtx.fillText(text, 0, 0);
+            canvasCtx.restore();
+        }
+
+        function draw() {
+            // 清空畫布
+            canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            // 1. 繪製攝影機背景 (如果有的話)
+            if (latestVideoFrame) {
+                canvasCtx.drawImage(latestVideoFrame, 0, 0, canvasElement.width, canvasElement.height);
+            }
+
+            // 2. 繪製半透明綠色桌球桌疊加層
+            canvasCtx.fillStyle = 'rgba(34, 139, 34, 0.75)'; // 森林綠帶透明度
+            canvasCtx.fillRect(20, 20, canvasElement.width - 40, canvasElement.height - 40);
+
+            // 畫白色邊框
+            canvasCtx.strokeStyle = 'white';
+            canvasCtx.lineWidth = 4;
+            canvasCtx.strokeRect(20, 20, canvasElement.width - 40, canvasElement.height - 40);
+
+            // 畫中間虛線網子
+            canvasCtx.beginPath();
+            canvasCtx.setLineDash([10, 15]);
+            canvasCtx.moveTo(canvasElement.width / 2, 20);
+            canvasCtx.lineTo(canvasElement.width / 2, canvasElement.height - 20);
+            canvasCtx.strokeStyle = 'rgba(255, 255, 255, 0.5)';
+            canvasCtx.stroke();
+            canvasCtx.setLineDash([]); // 恢復實線
+
+            // 3. 繪製計分板 (需要反向翻轉文字)
+            drawTextFlipped(`${player.score} : ${computer.score}`, canvasElement.width / 2, 70, 'white', 30);
+
+            // 4. 繪製玩家球拍 (黑色)
+            canvasCtx.fillStyle = '#222';
+            // 畫圓角矩形球拍
+            canvasCtx.beginPath();
+            canvasCtx.roundRect(player.x, player.y, PADDLE_WIDTH, PADDLE_HEIGHT, 10);
+            canvasCtx.fill();
+            // 加上紅色外框模擬截圖裡的樣子
+            canvasCtx.strokeStyle = 'rgba(255, 0, 0, 0.5)';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.stroke();
+
+            // 5. 繪製電腦 AI 球拍 (紅色)
+            canvasCtx.fillStyle = '#e74c3c';
+            canvasCtx.beginPath();
+            canvasCtx.roundRect(computer.x, computer.y, PADDLE_WIDTH, PADDLE_HEIGHT, 10);
+            canvasCtx.fill();
+
+            // 6. 繪製乒乓球
+            canvasCtx.fillStyle = 'white';
+            canvasCtx.beginPath();
+            canvasCtx.arc(ball.x, ball.y, BALL_RADIUS, 0, Math.PI * 2, false);
+            canvasCtx.fill();
+            canvasCtx.shadowBlur = 10;
+            canvasCtx.shadowColor = "white";
+            
+            // 7. 繪製玩家手指瞄準點 (視覺回饋)
+            canvasCtx.shadowBlur = 0; // 取消球的發光效果
+            canvasCtx.fillStyle = 'rgba(0, 255, 255, 0.5)';
+            canvasCtx.beginPath();
+            canvasCtx.arc(player.x + PADDLE_WIDTH/2, playerHandY, 5, 0, Math.PI * 2);
+            canvasCtx.fill();
+        }
+
+        // 遊戲主迴圈
+        function gameLoop() {
+            update();
+            draw();
+            requestAnimationFrame(gameLoop); // 以螢幕刷新率呼叫 (通常是 60fps)
+        }
+
+    </script>
+</body>
+</html>
